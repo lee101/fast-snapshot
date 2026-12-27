@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Build a self-contained Rust package in a persistent, serialized source slot."""
+
+import fcntl
+import os
+import re
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+
+def git(arg):
+    return Path(sp.check_output(["git", "rev-parse", arg], text=True).strip()).resolve()
+
+
+def main():
+    if sys.argv[1:] not in (
+        ["build"],
+        ["check"],
+        ["build", "--frozen"],
+        ["check", "--frozen"],
+    ):
+        sys.exit("usage: fast-snapshot build|check [--frozen]")
+    root = git("--show-toplevel")
+    if root != Path.cwd():
+        sys.exit("run from the repository root")
+    manifest = tomllib.loads(Path("Cargo.toml").read_text())
+    package = manifest.get("package", {})
+    name = package.get("name", "")
+    if (
+        not re.fullmatch(r"[A-Za-z0-9_-]+", name)
+        or "workspace" in manifest
+        or package.get("build")
+        or Path("build.rs").exists()
+        or Path(".cargo").exists()
+        or not Path("src/main.rs").is_file()
+        or Path("src/bin").exists()
+        or any(b["name"] != name for b in manifest.get("bin", []))
+    ):
+        sys.exit(
+            "requires a single binary package without workspace, build script or local Cargo configuration"
+        )
+    inputs = ["Cargo.toml", "Cargo.lock", "src"]
+    if name == "rust2blood":
+        inputs.append("runtime/rustls/probe/package.blood")
+    if name == "rust-to-mojo":
+        inputs.append("mojo_rt")
+    slot = git("--git-common-dir") / "fast-snapshot-v1"
+    slot.mkdir(mode=0o700, exist_ok=True)
+    with (slot / "lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        src = slot / "package"
+
+        def stage(path, dest):
+            old = src / Path(path).relative_to(root)
+            if old.is_file() and Path(path).read_bytes() == old.read_bytes():
+                os.link(old, dest)
+            else:
+                shutil.copyfile(path, dest)
+
+        # The path stays stable; replacing the tree removes deleted modules.
+        with tempfile.TemporaryDirectory(dir=slot) as tmp:
+            for item in inputs:
+                path = root / item
+                dest = Path(tmp) / item
+                if path.is_symlink() or any(p.is_symlink() for p in path.parents):
+                    sys.exit(f"symlink not supported: {path}")
+                if path.is_dir():
+                    if any(p.is_symlink() for p in path.rglob("*")):
+                        sys.exit(f"symlinks not supported in {path}")
+                    shutil.copytree(path, dest, copy_function=stage)
+                else:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    stage(path, dest)
+            if src.exists():
+                shutil.rmtree(src)
+            os.rename(tmp, src)
+        env = dict(
+            os.environ,
+            CARGO_TARGET_DIR=str(slot / "target"),
+            CARGO_PROFILE_DEV_DEBUG="0",
+            RUSTC_WRAPPER="",
+            RUSTC_WORKSPACE_WRAPPER="",
+        )
+        env.pop("CARGO_BUILD_BUILD_DIR", None)
+        result = sp.run(
+            [
+                "cargo",
+                "+nightly",
+                "-Zcodegen-backend",
+                "--config",
+                'profile.dev.codegen-backend="cranelift"',
+                sys.argv[1],
+                "--bin",
+                name,
+                "--frozen",
+            ],
+            check=False,
+            cwd=src,
+            env=env,
+        )
+        if result.returncode:
+            sys.exit(result.returncode)
+        if sys.argv[1] == "build":
+            dest = root / "target/fast-snapshot/debug"
+            dest.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=dest) as tmp:
+                output = Path(tmp) / name
+                shutil.copy2(slot / "target/debug" / name, output)
+                os.replace(output, dest / name)
+
+
+if __name__ == "__main__":
+    main()
